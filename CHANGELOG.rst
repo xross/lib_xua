@@ -2,8 +2,11 @@ lib_xua change log
 ==================
 
 UNRELEASED
----------
+----------
 
+  * FIXED:     USB audio IN packets could contain repeated or out-of-order
+    samples when the host resumed polling after a FIFO overflow. The IN
+    endpoint now uses a separate buffer for one packet.
   * FIXED:     USB audio IN FIFO overflow recovery now keeps exactly the two
     newest complete packets without scanning the FIFO.
   * CHANGED:   Reduced the time taken to calculate asynchronous USB audio

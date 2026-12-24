@@ -72,6 +72,12 @@ unsigned audioBuffIn[(BUFF_SIZE_IN >> 2)+ (MAX_DEVICE_AUD_PACKET_SIZE_IN >> 2)];
 /* Shift down accounts for bytes -> words */
 unsigned inZeroBuff[(MAX_DEVICE_AUD_PACKET_SIZE_IN >> 2)];
 
+#if (NUM_USB_CHAN_IN > 0)
+/* XUD can hold an IN packet across any number of FIFO wraps. */
+static unsigned inPacket[(MAX_DEVICE_AUD_PACKET_SIZE_IN + 3) >> 2];
+unsigned g_inPacketDropped = 0;
+#endif
+
 void GetADCCounts(unsigned samFreq, int &min, int &mid, int &max);
 
 /* Globals for EP types */
@@ -563,6 +569,7 @@ __builtin_unreachable();
                 assert(fillLevel >= 4 + previousSize + 4 + datasize);
                 fillLevel = 4 + previousSize + 4 + datasize;
                 SET_SHARED_GLOBAL(g_aud_to_host_rdptr, previousPacket);
+                SET_SHARED_GLOBAL(g_inPacketDropped, 1);
             }
 
             previousPacket = packetStart;
@@ -689,7 +696,6 @@ void XUA_Buffer_Decouple(chanend c_mix_out
 
     t = array_to_xc_ptr(audioBuffIn);
 
-    int aud_to_host_buffer;
     aud_to_host_fifo_start = t;
     aud_to_host_fifo_end = aud_to_host_fifo_start + BUFF_SIZE_IN;
     SET_SHARED_GLOBAL(g_aud_to_host_wrptr, aud_to_host_fifo_start);
@@ -799,9 +805,6 @@ void XUA_Buffer_Decouple(chanend c_mix_out
                     SET_SHARED_GLOBAL(g_aud_to_host_dptr,aud_to_host_fifo_start+4);
                     SET_SHARED_GLOBAL(g_aud_to_host_fill_level, 0);
 
-                    /* Set buffer to send back to zeros buffer */
-                    aud_to_host_buffer = aud_to_host_zeros;
-
 #if (NUM_USB_CHAN_IN > 0)
                     /* Update size of zeros buffer (and sampsToWrite) */
                     SetupZerosSendBuffer(aud_to_host_usb_ep, sampFreq, g_curSubSlot_In, aud_to_host_zeros);
@@ -853,9 +856,6 @@ void XUA_Buffer_Decouple(chanend c_mix_out
                 SET_SHARED_GLOBAL(g_aud_to_host_wrptr,aud_to_host_fifo_start);
                 SET_SHARED_GLOBAL(g_aud_to_host_dptr,aud_to_host_fifo_start+4);
                 SET_SHARED_GLOBAL(g_aud_to_host_fill_level, 0);
-
-                /* Set buffer back to zeros buffer */
-                aud_to_host_buffer = aud_to_host_zeros;
 
 #if (NUM_USB_CHAN_IN > 0)
                 /* Update size of zeros buffer (and sampsToWrite) */
@@ -1079,14 +1079,7 @@ void XUA_Buffer_Decouple(chanend c_mix_out
                     */
                     if ((fillLevel >= (min_pkt_size*2)) && (fillLevel <= (max_pkt_size*2)))
                     {
-                        int aud_to_host_rdptr;
-                        GET_SHARED_GLOBAL(aud_to_host_rdptr, g_aud_to_host_rdptr);
                         inUnderflow = 0;
-                        aud_to_host_buffer = aud_to_host_rdptr;
-                    }
-                    else
-                    {
-                        aud_to_host_buffer = aud_to_host_zeros;
                     }
                 }
                 else
@@ -1100,43 +1093,65 @@ void XUA_Buffer_Decouple(chanend c_mix_out
                     GET_SHARED_GLOBAL(aud_to_host_rdptr, g_aud_to_host_rdptr);
                     GET_SHARED_GLOBAL(fillLevel, g_aud_to_host_fill_level);
 
-                    /* Read datalength and round to nearest word */
-                    read_via_xc_ptr(datalength, aud_to_host_rdptr);
-                    datalength = ((datalength + 3) & ~0x3) + 4;
-                    assert(datalength >= 4);
-                    assert(fillLevel >= datalength);
-
-                    aud_to_host_rdptr += datalength;
-                    fillLevel -= datalength;
-
-                    if (aud_to_host_rdptr >= aud_to_host_fifo_end)
+                    /* If overflow discarded the armed packet, its completion
+                     * cannot consume the new head, even at the same address. */
+                    unsigned dropped;
+                    GET_SHARED_GLOBAL(dropped, g_inPacketDropped);
+                    if (!dropped)
                     {
-                        aud_to_host_rdptr = aud_to_host_fifo_start;
+                        read_via_xc_ptr(datalength, aud_to_host_rdptr);
+                        datalength = ((datalength + 3) & ~0x3) + 4;
+                        assert(datalength >= 4);
+                        assert(fillLevel >= datalength);
+                        aud_to_host_rdptr += datalength;
+                        fillLevel -= datalength;
+                        if (aud_to_host_rdptr >= aud_to_host_fifo_end)
+                            aud_to_host_rdptr = aud_to_host_fifo_start;
+                        SET_SHARED_GLOBAL(g_aud_to_host_rdptr, aud_to_host_rdptr);
+                        SET_SHARED_GLOBAL(g_aud_to_host_fill_level, fillLevel);
                     }
-                    SET_SHARED_GLOBAL(g_aud_to_host_rdptr, aud_to_host_rdptr);
-                    SET_SHARED_GLOBAL(g_aud_to_host_fill_level, fillLevel);
 
                     /* Check for read pointer hitting write pointer - underflow */
-                    if (fillLevel != 0)
-                    {
-                        aud_to_host_buffer = aud_to_host_rdptr;
-                    }
-                    else
+                    if (!fillLevel)
                     {
                         assert(aud_to_host_rdptr == aud_to_host_wrptr);
                         inUnderflow = 1;
-                        aud_to_host_buffer = aud_to_host_zeros;
                     }
                 }
 
-                /* Request to send packet */
+                if (inUnderflow)
                 {
                     int len;
-                    asm volatile("ldw %0, %1[0]":"=r"(len):"r"(aud_to_host_buffer));
-                    XUD_SetReady_InPtr(aud_to_host_usb_ep, aud_to_host_buffer+4, len);
+                    read_via_xc_ptr(len, aud_to_host_zeros);
+                    XUD_SetReady_InPtr(aud_to_host_usb_ep, aud_to_host_zeros + 4, len);
+                    ENABLE_INTERRUPTS();
                 }
-
-                ENABLE_INTERRUPTS();
+                else
+                {
+                    /* Interrupts must remain enabled during the payload copy.
+                     * If overflow moves the head meanwhile, retry from the
+                     * retained pair before handing the snapshot to XUD. */
+                    unsigned dropped;
+                    unsigned len;
+                    do
+                    {
+                        xc_ptr aud_to_host_buffer;
+                        SET_SHARED_GLOBAL(g_inPacketDropped, 0);
+                        GET_SHARED_GLOBAL(aud_to_host_buffer, g_aud_to_host_rdptr);
+                        read_via_xc_ptr(len, aud_to_host_buffer);
+                        ENABLE_INTERRUPTS();
+                        for (unsigned i = 0; i < (len + 3) >> 2; ++i)
+                        {
+                            unsigned word;
+                            read_via_xc_ptr_indexed(word, aud_to_host_buffer + 4, i);
+                            inPacket[i] = word;
+                        }
+                        DISABLE_INTERRUPTS();
+                        GET_SHARED_GLOBAL(dropped, g_inPacketDropped);
+                    } while (dropped);
+                    XUD_SetReady_InPtr(aud_to_host_usb_ep, array_to_xc_ptr(inPacket), len);
+                    ENABLE_INTERRUPTS();
+                }
 
                 continue;
             }
