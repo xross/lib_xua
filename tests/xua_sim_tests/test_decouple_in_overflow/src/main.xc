@@ -79,7 +79,9 @@ static inline void Trigger_audiohub(chanend c, unsigned cmd, int count)
     {
         c <: cmd;
         t :> time;
-        t when timerafter(time+DELAY) :> void;
+        /* The channel synchronises successive requests. Leave time for
+         * the final interrupt to commit the packet before observing it. */
+        t when timerafter(time + (i + 1 == count ? DELAY : 500)) :> void;
     }
 }
 
@@ -228,6 +230,40 @@ int stim(chanend c_stim_ep, chanend c_stim_au)
 
         prev_fill_level = 0;
     }
+
+    /* Leave a real data packet armed, not the initial silence packet.
+     * Stop polling for long enough for the producer to reuse its FIFO
+     * address. XUD must still see the original length and data. */
+    const int armedStart = RAMP_START_VALUE + total_samples_written_per_channel * NUM_USB_CHAN_IN;
+    g_speed = pktSamplesPerChan << 16;
+    Trigger_audiohub(c_stim_au, CMD_GEN_RAMP, currentPktSamples + pktSamplesPerChan);
+    total_samples_written_per_channel += currentPktSamples + pktSamplesPerChan;
+    Trigger_EP_Buffer(c_stim_ep, CMD_CHECK_UNDERFLOW);
+    unsafe {
+        assert(*gp_inEpReady && *gp_inEpLength == currentPktSamples * NUM_USB_CHAN_IN * SUBSLOT_SIZE_BYTES);
+    }
+
+    int overflows = 0;
+    GET_SHARED_GLOBAL(prev_fill_level, g_aud_to_host_fill_level);
+    while (overflows < 2)
+    {
+        Trigger_audiohub(c_stim_au, CMD_GEN_RAMP, pktSamplesPerChan);
+        total_samples_written_per_channel += pktSamplesPerChan;
+        GET_SHARED_GLOBAL(aud_to_host_buf_fill_level, g_aud_to_host_fill_level);
+        if (aud_to_host_buf_fill_level < prev_fill_level)
+            ++overflows;
+        prev_fill_level = aud_to_host_buf_fill_level;
+    }
+
+    Trigger_EP_Buffer_ramp_start_offset(c_stim_ep, CMD_CHECK_RAMP_START_OFFSET, armedStart);
+    /* Completing the old packet must not pop either of the retained packets. */
+    const int retainedStart = RAMP_START_VALUE
+            + (total_samples_written_per_channel - 2 * pktSamplesPerChan) * NUM_USB_CHAN_IN;
+    Trigger_EP_Buffer_ramp_start_offset(c_stim_ep, CMD_CHECK_RAMP_START_OFFSET, retainedStart);
+    Trigger_EP_Buffer(c_stim_ep, CMD_CHECK_RAMP);
+    Trigger_EP_Buffer(c_stim_ep, CMD_CHECK_UNDERFLOW);
+    GET_SHARED_GLOBAL(aud_to_host_buf_fill_level, g_aud_to_host_fill_level);
+    assert(aud_to_host_buf_fill_level == 0);
 
     printstr("End test\n");
     // End the test
